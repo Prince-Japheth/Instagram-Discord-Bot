@@ -2,6 +2,7 @@
 import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 import yaml
 from aiohttp import web
@@ -13,6 +14,8 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from tracking import HEALTH, DiscordError, Ledger, new_posts
+
 # Load config with fallback to environment variables
 config = {}
 if os.path.exists("config.yaml"):
@@ -23,6 +26,9 @@ DISCORD_CFG = config.get("DISCORD", {})
 TOKEN = os.getenv("DISCORD_TOKEN", DISCORD_CFG.get("TOKEN", ""))
 GUILD_NAME = os.getenv("DISCORD_GUILD_NAME", DISCORD_CFG.get("GUILD_NAME", ""))
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", DISCORD_CFG.get("WEBHOOK_URL", ""))
+# Where the bot remembers its place between restarts (see setup_ledger.py)
+LEDGER_MESSAGE_ID = os.getenv("LEDGER_MESSAGE_ID", DISCORD_CFG.get("LEDGER_MESSAGE_ID", ""))
+LEDGER_WEBHOOK_URL = os.getenv("LEDGER_WEBHOOK_URL", "") or WEBHOOK_URL
 
 # Configure Discord Bot
 intents = discord.Intents.default()
@@ -290,8 +296,16 @@ async def dashboard_handler(request):
 
 
 async def health_check_handler(request):
-    """Health check endpoint for UptimeRobot and Render."""
-    return web.Response(text="Instagram Discord Bot is running healthy!\n")
+    """For UptimeRobot: 503 once nothing has worked for several hours."""
+    from instagram import CHECK_HOURS, TARGET_USERS
+
+    healthy, text = HEALTH.report(TARGET_USERS, max(6, 3 * CHECK_HOURS) * 3600)
+    return web.Response(text=text, status=200 if healthy else 503)
+
+
+async def live_handler(request):
+    """For Render's own health check, if one is set: only says the process is up."""
+    return web.Response(text="alive\n")
 
 
 async def trigger_handler(request):
@@ -341,6 +355,7 @@ async def start_web_server():
     app = web.Application()
     app.router.add_get("/", dashboard_handler)
     app.router.add_get("/health", health_check_handler)
+    app.router.add_get("/live", live_handler)
     app.router.add_get("/trigger", trigger_handler)
     app.router.add_post("/trigger", trigger_handler)
 
@@ -352,61 +367,78 @@ async def start_web_server():
     print(f"[Web Server] Dashboard and health endpoint listening on port {port}")
 
 
-async def run_webhook_loop():
-    """Autonomous scheduler loop that posts updates directly via Webhook without needing a bot token."""
+async def check_feeds(ledger):
+    """One pass over all accounts. Sends everything published since the last sent post,
+    oldest first. Returns False if the ledger could not be read, so nothing was checked."""
     from instagram import (
-        fetch_latest_post_sync,
+        fetch_recent_posts_sync,
         send_post_via_webhook,
         TARGET_USERS,
-        CHECK_HOURS,
+        MAX_POSTS_PER_CHECK,
         SESSION_ID,
     )
 
-    print(f"[Webhook Mode] Starting loop checking {TARGET_USERS} every {CHECK_HOURS} hour(s)...")
-    last_shortcodes = {}
     loop_obj = asyncio.get_running_loop()
 
-    # Establish baseline on boot so we do not re-send existing posts on deploy or restart
-    print("[Webhook Mode] Establishing initial baseline for tracked feeds...")
+    def run(func, *args):
+        return loop_obj.run_in_executor(None, func, *args)
+
+    try:
+        await run(ledger.load)
+        # An account seen for the first time starts from now, so old posts are never sent as new.
+        for username in TARGET_USERS:
+            if username not in ledger.marks:
+                ledger.advance(username, time.time())
+        await run(ledger.save)
+    except DiscordError as e:
+        # Sending without a working ledger risks duplicates after a restart, so wait instead.
+        HEALTH.ledger_note = str(e)
+        print(f"[Webhook Mode] Ledger problem, skipping this check: {e}")
+        return False
+    HEALTH.ledger_note = "ok" if ledger.persistent else "memory only, posts made while down are missed"
+
     for username in TARGET_USERS:
         try:
-            post = await loop_obj.run_in_executor(
-                None, fetch_latest_post_sync, username, SESSION_ID
-            )
-            if post:
-                last_shortcodes[username] = post["shortcode"]
-                print(f"[Webhook Mode] Baseline recorded for @{username}: {post['shortcode']}")
+            posts = await run(fetch_recent_posts_sync, username, SESSION_ID)
+            fresh = new_posts(posts, ledger.marks[username])
+            print(f"[Webhook Mode] @{username}: {len(posts)} post(s) fetched, {len(fresh)} new")
+            for post in fresh[:MAX_POSTS_PER_CHECK]:
+                try:
+                    await run(send_post_via_webhook, WEBHOOK_URL, post)
+                    HEALTH.delivery(True)
+                    print(f"[Webhook Mode] Delivered @{username} {post['shortcode']}")
+                except DiscordError as e:
+                    HEALTH.delivery(False)
+                    if e.status != 400:
+                        raise
+                    # Discord will never accept this one; do not let it block later posts.
+                    print(f"[Webhook Mode] Discord refused {post['shortcode']}, skipping it: {e}")
+                ledger.advance(username, post["timestamp"].timestamp())
+                try:
+                    await run(ledger.save)
+                except DiscordError as e:
+                    HEALTH.ledger_note = str(e)
+                    print(f"[Webhook Mode] Could not save the ledger, stopping this check: {e}")
+                    return False
+                await asyncio.sleep(2)
         except Exception as e:
-            print(f"[Webhook Mode] Could not establish baseline for @{username}: {e}")
+            print(f"[Webhook Mode] Error processing @{username}: {e}")
         await asyncio.sleep(2)
+    return True
 
-    sleep_seconds = int(CHECK_HOURS * 3600)
-    print(f"[Webhook Mode] Baseline complete. Monitoring for NEW posts every {CHECK_HOURS} hour(s)...")
-    await asyncio.sleep(sleep_seconds)
+
+async def run_webhook_loop():
+    """Autonomous scheduler loop that posts updates directly via Webhook without needing a bot token."""
+    from instagram import TARGET_USERS, CHECK_HOURS
+
+    ledger = Ledger(LEDGER_WEBHOOK_URL, LEDGER_MESSAGE_ID)
+    print(f"[Webhook Mode] Checking {TARGET_USERS} every {CHECK_HOURS} hour(s)...")
+    if not ledger.persistent:
+        print("[Webhook Mode] LEDGER_MESSAGE_ID is not set: posts made while the bot is down will be missed.")
 
     while True:
-        for username in TARGET_USERS:
-            try:
-                print(f"[Webhook Mode] Checking posts for @{username}...")
-                post = await loop_obj.run_in_executor(
-                    None, fetch_latest_post_sync, username, SESSION_ID
-                )
-                if post:
-                    shortcode = post["shortcode"]
-                    if last_shortcodes.get(username) != shortcode:
-                        await loop_obj.run_in_executor(
-                            None, send_post_via_webhook, WEBHOOK_URL, post
-                        )
-                        last_shortcodes[username] = shortcode
-                        print(f"[Webhook Mode] Successfully delivered new post for @{username} ({shortcode})")
-                    else:
-                        print(f"[Webhook Mode] No new post for @{username} (already posted {shortcode})")
-            except Exception as e:
-                print(f"[Webhook Mode] Error processing @{username}: {e}")
-            await asyncio.sleep(4)
-
-        print(f"[Webhook Mode] Check complete. Next check in {CHECK_HOURS} hour(s)...")
-        await asyncio.sleep(sleep_seconds)
+        checked = await check_feeds(ledger)
+        await asyncio.sleep(CHECK_HOURS * 3600 if checked else 300)
 
 
 async def main():

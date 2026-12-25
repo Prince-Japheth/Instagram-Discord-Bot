@@ -48,7 +48,10 @@ async def main():
             print(f"\nFetching latest post for @{username}...")
             post = fetch_latest_post_sync(username)
             if post:
-                send_post_via_webhook(webhook_url, post)
+                try:
+                    send_post_via_webhook(webhook_url, post)
+                except Exception as e:
+                    print(f"[Error] {e}")
             else:
                 print(f"[Warning] Could not fetch latest post for @{username} at this time.")
         return

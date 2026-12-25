@@ -14,7 +14,7 @@ Operates 100% free with no paid subscriptions (no MEE6, no Pingcord, no RSS.app 
   - **Webhook Mode (Recommended):** Post directly to any channel via a Discord Webhook URL. Zero bot setup, developer portal, or guild permissions required.
   - **Bot Token Mode:** Connect as an authenticated Discord Bot user.
 - **The Citadel Dashboard:** An A Song of Ice and Fire-themed web interface running on the server root, allowing server administrators to manually trigger post checks with a single click from any device.
-- **No Redeploy Spam:** Establishes an initial baseline upon boot so that redeploying or restarting the server never re-sends previously posted content.
+- **Catches Up After Downtime:** Remembers the last sent post per account in a Discord message, so a restart sends what was missed, oldest first (up to 5 per account per check), without repeats.
 - **24/7 Keep-Alive Architecture:** Exposes a lightweight `/health` HTTP endpoint so free cloud hosts (like Render) remain awake indefinitely using free uptime pingers.
 
 ---
@@ -46,7 +46,15 @@ The simplest and most reliable way to set this up for your Discord server is usi
    - `INSTAGRAM_HOURS`: `1` *(checks every 1 hour; use `0.5` for 30 minutes)*
 6. Click **Deploy Web Service**.
 
-### Step 3: Keep 24/7 Active via Free Uptime Monitor
+### Step 3: Give the Bot a Memory
+Render's free disk is wiped on every restart, so the bot keeps its place in one Discord message that it edits. Without this step it still runs, but misses posts made while it was down.
+1. Run `python setup_ledger.py` once and paste a webhook URL when asked. Add `--since YYYY-MM-DD` to also send posts published since that date.
+2. Set `LEDGER_MESSAGE_ID` in Render to the id it prints. Do not delete that message.
+3. To keep the message out of the public channel, use a webhook from a private channel and set its URL as `LEDGER_WEBHOOK_URL` too.
+
+Bot Token mode does not need this: it reads its own channel history.
+
+### Step 4: Keep 24/7 Active via Free Uptime Monitor
 Render's free tier idles web services after 15 minutes of inactivity. To prevent it from ever sleeping:
 1. Copy your Render web service URL (e.g., `https://your-bot-name.onrender.com`).
 2. Go to [UptimeRobot](https://uptimerobot.com) (free) or [cron-job.org](https://cron-job.org).
@@ -55,6 +63,8 @@ Render's free tier idles web services after 15 minutes of inactivity. To prevent
    - **URL:** `https://your-bot-name.onrender.com/health`
    - **Monitoring Interval:** Every `5 minutes` or `10 minutes`
 4. Save the monitor. UptimeRobot will ping the health endpoint on schedule, keeping your bot alive 24/7 for free.
+
+`/health` lists the last successful fetch per account. It answers 503 when no account could be fetched, or Discord refused every delivery, for 6 hours (or 3 checks, if longer). If you set a Health Check Path in Render, use `/live`, which only says the process is up.
 
 ---
 
@@ -96,6 +106,8 @@ Settings can be managed either via `config.yaml` or as environment variables:
 | Environment Variable | `config.yaml` Key | Description | Default |
 | :--- | :--- | :--- | :--- |
 | `DISCORD_WEBHOOK_URL` | `DISCORD.WEBHOOK_URL` | Discord Webhook URL for posting updates | `""` |
+| `LEDGER_MESSAGE_ID` | `DISCORD.LEDGER_MESSAGE_ID` | Message where the bot remembers its place (from `setup_ledger.py`) | `""` |
+| `LEDGER_WEBHOOK_URL` | | Webhook that owns that message, if not the main one | main webhook |
 | `DISCORD_USE_WEBHOOK_PROFILE` | `DISCORD.USE_WEBHOOK_PROFILE` | Use webhook name and avatar configured in Discord | `true` |
 | `DISCORD_TOKEN` | `DISCORD.TOKEN` | Bot token (if using Bot Token mode instead of Webhook) | `""` |
 | `DISCORD_GUILD_NAME` | `DISCORD.GUILD_NAME` | Server name (for Bot Token mode) | `""` |

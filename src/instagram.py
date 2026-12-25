@@ -4,13 +4,17 @@ import json
 import os
 import re
 import ssl
+import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
+from itertools import islice
 import yaml
 import requests
 import discord
 from discord.ext import commands
 from discord.ext.tasks import loop
+
+from tracking import HEALTH, SHORTCODE_RE, DiscordError, discord_request, new_posts, shortcode_time
 
 # Load configuration with fallback to environment variables
 config = {}
@@ -46,6 +50,9 @@ else:
 ACCOUNT_ALIASES = {"westerosies": "westerosies_"}
 TARGET_USERS = [ACCOUNT_ALIASES.get(u.lower(), u) for u in parsed_users]
 
+# Most posts sent per account in one check. Anything beyond this goes out at the next check.
+MAX_POSTS_PER_CHECK = 5
+
 # High-availability RSS-Bridge instances for anonymous public Instagram access
 BRIDGE_HOSTS = [
     "https://rss-bridge.sans-nuage.fr",
@@ -58,63 +65,66 @@ REQ_HEADERS = {
 }
 
 
+def _parse_bridge_item(username: str, item: dict):
+    """Turns one feed item into a post, or returns None if it is not an Instagram post."""
+    post_url = item.get("url") or item.get("id") or ""
+    match = SHORTCODE_RE.search(post_url)
+    if not match:
+        # RSS-Bridge reports its own failures as a feed item, which must not reach Discord.
+        print(f"[Fetch] @{username}: ignored a feed item that is not a post: {str(item.get('title'))[:120]!r}")
+        return None
+    shortcode = match.group(1)
+
+    try:
+        dt = datetime.fromisoformat(item["date_modified"].replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+    except (KeyError, AttributeError, ValueError):
+        dt = shortcode_time(shortcode)
+
+    # Extract all image attachments for carousel support
+    image_urls = []
+    for att in item.get("attachments") or []:
+        u = att.get("url")
+        if u and u not in image_urls:
+            image_urls.append(u)
+    if not image_urls:
+        image_urls.append(f"{post_url.rstrip('/')}/media/?size=l")
+
+    return {
+        "username": username,
+        "shortcode": shortcode,
+        "post_url": post_url,
+        "caption": item.get("title") or "",
+        "display_url": image_urls[0],
+        "images": image_urls,
+        "is_carousel": len(image_urls) > 1,
+        "timestamp": dt,
+        "acc_url": f"https://www.instagram.com/{username}/",
+    }
+
+
 def _fetch_from_bridge_sync(username: str):
-    """Fetch latest post from public bridge instances without login, supporting carousels."""
+    """Fetch recent posts from public bridge instances without login, supporting carousels."""
     for host in BRIDGE_HOSTS:
         url = f"{host}/?action=display&bridge=Instagram&context=Username&u={username}&format=Json"
         try:
             req = urllib.request.Request(url, headers=REQ_HEADERS)
-            with urllib.request.urlopen(req, context=SSL_CTX, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-                items = data.get("items", [])
-                if not items:
-                    continue
-
-                latest = items[0]
-                post_url = latest.get("url") or latest.get("id", "")
-                match = re.search(r"/p/([A-Za-z0-9_-]+)", post_url)
-                shortcode = match.group(1) if match else post_url
-
-                # Extract all image attachments for carousel support
-                image_urls = []
-                attachments = latest.get("attachments", [])
-                if attachments and isinstance(attachments, list):
-                    for att in attachments:
-                        u = att.get("url")
-                        if u and u not in image_urls:
-                            image_urls.append(u)
-
-                if not image_urls and post_url:
-                    image_urls.append(f"{post_url.rstrip('/')}/media/?size=l")
-
-                # Parse date
-                date_str = latest.get("date_modified")
-                try:
-                    dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-                except Exception:
-                    dt = datetime.utcnow()
-
-                caption = latest.get("title", "")
-
-                return {
-                    "username": username,
-                    "shortcode": shortcode,
-                    "post_url": post_url,
-                    "caption": caption,
-                    "display_url": image_urls[0] if image_urls else None,
-                    "images": image_urls,
-                    "is_carousel": len(image_urls) > 1,
-                    "timestamp": dt,
-                    "acc_url": f"https://www.instagram.com/{username}/",
-                }
-        except Exception:
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=20) as resp:
+                items = json.loads(resp.read().decode()).get("items") or []
+            posts = [p for p in (_parse_bridge_item(username, i) for i in items) if p]
+        except Exception as e:
+            print(f"[Fetch] @{username}: {host} failed: {type(e).__name__}: {e}")
             continue
-
-    return None
+        if posts:
+            return posts
+        print(f"[Fetch] @{username}: {host} returned no posts")
+    return []
 
 
 def _fetch_with_instaloader_sync(username: str, session_id: str):
-    """Fallback fetcher using Instaloader when a sessionid is provided."""
+    """Fetches recent posts using Instaloader when a sessionid is provided."""
     import instaloader
 
     loader = instaloader.Instaloader(
@@ -133,33 +143,42 @@ def _fetch_with_instaloader_sync(username: str, session_id: str):
     )
 
     profile = instaloader.Profile.from_username(loader.context, username)
-    for post in profile.get_posts():
-        image_urls = [post.url]
-        return {
-            "username": profile.username,
+    # Pinned posts come first and can be old, so take a full page and let callers sort by date.
+    return [
+        {
+            "username": username,
             "shortcode": post.shortcode,
             "post_url": f"https://www.instagram.com/p/{post.shortcode}/",
             "caption": post.caption or "",
             "display_url": post.url,
-            "images": image_urls,
+            "images": [post.url],
             "is_carousel": False,
-            "timestamp": post.date_utc,
-            "acc_url": f"https://www.instagram.com/{profile.username}/",
+            "timestamp": post.date_utc.replace(tzinfo=timezone.utc),
+            "acc_url": f"https://www.instagram.com/{username}/",
         }
-    return None
+        for post in islice(profile.get_posts(), 12)
+    ]
+
+
+def fetch_recent_posts_sync(username: str, session_id: str = ""):
+    """Recent posts, using authenticated instaloader with anonymous bridge fallbacks.
+    Returns an empty list if every source failed; the reasons are logged."""
+    posts = []
+    if session_id:
+        try:
+            posts = _fetch_with_instaloader_sync(username, session_id)
+        except Exception as e:
+            print(f"[Fetch] @{username}: Instaloader session fetch failed: {e}. Trying bridge...")
+    posts = posts or _fetch_from_bridge_sync(username)
+    if posts:
+        HEALTH.fetch_ok(username)
+    return posts
 
 
 def fetch_latest_post_sync(username: str, session_id: str = ""):
-    """Combines authenticated instaloader with anonymous bridge fallbacks."""
-    if session_id:
-        try:
-            res = _fetch_with_instaloader_sync(username, session_id)
-            if res:
-                return res
-        except Exception as e:
-            print(f"[Instagram Cog] Instaloader session fetch failed: {e}. Trying bridge...")
-
-    return _fetch_from_bridge_sync(username)
+    """The most recently published post, or None."""
+    posts = fetch_recent_posts_sync(username, session_id)
+    return max(posts, key=lambda p: p["timestamp"], default=None)
 
 
 def _download_image_bytes(url: str):
@@ -184,27 +203,56 @@ def _download_image_bytes(url: str):
 class Instagram(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.last_shortcodes = {}
+        self.started = time.time()
+        self.marks = {}
         self.check_posts.change_interval(hours=CHECK_HOURS)
         self.check_posts.start()
 
     def cog_unload(self):
         self.check_posts.cancel()
 
-    async def get_latest_post(self, username: str):
-        """Runs the network fetch in a background thread executor."""
-        loop_obj = asyncio.get_running_loop()
-        try:
-            return await loop_obj.run_in_executor(
-                None, fetch_latest_post_sync, username, SESSION_ID
-            )
-        except Exception as e:
-            print(f"[Instagram Cog] Warning: Failed to fetch posts for @{username}: {e}")
-            return None
+    @staticmethod
+    def _plain_embed(post):
+        """Text and link only, for when the images cannot be attached."""
+        embed = discord.Embed(
+            title=f"New Instagram post ({post['timestamp']:%Y-%m-%d %H:%M} UTC)",
+            description=post["caption"][:1000] or "*(No caption)*",
+            url=post["post_url"],
+            color=0xDD2A7B,
+        )
+        embed.set_author(name=f"@{post['username']}", url=post["acc_url"])
+        return embed
+
+    async def _read_history(self, channel):
+        """What this bot already posted. Channel history survives restarts, so it is the
+        bot-token mode's memory. Returns (shortcodes, {username: time of newest post})."""
+        seen, marks = set(), {}
+        async for message in channel.history(limit=300):
+            if message.author.id != self.bot.user.id:
+                continue
+            for embed in message.embeds:
+                match = SHORTCODE_RE.search(str(embed.url or ""))
+                if not match:
+                    continue
+                seen.add(match.group(1))
+                when = re.search(r"\((\d{4}-\d\d-\d\d \d\d:\d\d) UTC\)", str(embed.title or ""))
+                if when and embed.author and embed.author.name:
+                    username = embed.author.name.lstrip("@").lower()
+                    mark = datetime.strptime(when.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+                    # Titles have no seconds; `seen` covers posts within that minute.
+                    marks[username] = max(mark.timestamp() - 1, marks.get(username, 0))
+        return seen, marks
 
     @loop(hours=1)
     async def check_posts(self):
         """Periodically checks if new Instagram posts have been uploaded."""
+        try:
+            await self._check_all()
+        except Exception as e:
+            # An uncaught error would stop the loop for good.
+            print(f"[Instagram Cog] Check failed: {type(e).__name__}: {e}")
+
+    async def _check_all(self):
         channel = discord.utils.get(
             self.bot.get_all_channels(),
             guild__name=GUILD_NAME,
@@ -217,137 +265,123 @@ class Instagram(commands.Cog):
             )
             return
 
+        seen, history_marks = await self._read_history(channel)
+        loop_obj = asyncio.get_running_loop()
+
         for username in TARGET_USERS:
+            # Never posted here before: only send what is published from now on.
+            mark = max(self.marks.get(username, 0), history_marks.get(username.lower(), 0)) or self.started
             try:
-                post = await self.get_latest_post(username)
-                if not post:
-                    continue
-
-                shortcode = post["shortcode"]
-                post_url = post["post_url"]
-
-                # In-memory deduplication check
-                if self.last_shortcodes.get(username) == shortcode:
-                    continue
-
-                # Channel history deduplication check
-                already_posted = False
-                async for message in channel.history(limit=40):
-                    if message.author.id == self.bot.user.id and message.embeds:
-                        embed = message.embeds[0]
-                        if embed.url == post_url:
-                            already_posted = True
-                            break
-                        if embed.author and embed.author.name.lower() == username.lower():
-                            if shortcode in (embed.description or "") or embed.url == post_url:
-                                already_posted = True
-                                break
-
-                if already_posted:
-                    self.last_shortcodes[username] = shortcode
-                    continue
-
-                # Prepare post details
-                formatted_time = post["timestamp"].strftime("%Y-%m-%d %H:%M UTC")
-                caption = post["caption"]
-                if len(caption) > 1000:
-                    caption = caption[:997] + "..."
-
-                images = post.get("images", [])
-                total_slides = len(images)
-                loop_obj = asyncio.get_running_loop()
-
-                # Case 1: Carousel post (multiple images)
-                if total_slides > 1:
-                    # Discord allows at most 10 embeds/files per individual message.
-                    # We chunk into batches of 10 so carousels of 10+ slides (up to Instagram's 20 limit) are completely sent.
-                    CHUNK_SIZE = 10
-                    for chunk_idx, i in enumerate(range(0, total_slides, CHUNK_SIZE)):
-                        chunk_images = images[i:i + CHUNK_SIZE]
-                        download_tasks = [
-                            loop_obj.run_in_executor(None, _download_image_bytes, url)
-                            for url in chunk_images
-                        ]
-                        downloaded_bytes = await asyncio.gather(*download_tasks)
-
-                        embeds = []
-                        files = []
-                        for sub_idx, img_data in enumerate(downloaded_bytes):
-                            if not img_data:
-                                continue
-                            slide_num = i + sub_idx + 1
-                            filename = f"slide_{slide_num}.jpg"
-                            files.append(discord.File(io.BytesIO(img_data), filename=filename))
-
-                            # Multiple embeds sharing the same URL form a Discord Gallery Grid
-                            e = discord.Embed(url=post_url, color=0xDD2A7B)
-                            e.set_image(url=f"attachment://{filename}")
-
-                            # Main embed details on first slide of first chunk
-                            if sub_idx == 0 and chunk_idx == 0:
-                                e.title = f"New Instagram post ({formatted_time})"
-                                desc = caption if caption else "*(No caption)*"
-                                e.description = f"{desc}\n\n[View all {total_slides} slides on Instagram ↗]({post_url})"
-                                e.set_author(name=f"@{post['username']}", url=post["acc_url"])
-                                e.set_footer(text=f"All {total_slides} slides attached • Click any image to view all slides")
-                            elif sub_idx == 0:
-                                e.title = f"Post continuation (Slides {i+1}–{min(i+CHUNK_SIZE, total_slides)})"
-                                e.set_footer(text=f"Slides {i+1} to {min(i+CHUNK_SIZE, total_slides)} of {total_slides}")
-
-                            embeds.append(e)
-
-                        if embeds:
-                            await channel.send(embeds=embeds, files=files)
-                        await asyncio.sleep(1)
-                    else:
-                        single_embed = discord.Embed(
-                            title=f"New Instagram post ({formatted_time})",
-                            description=caption,
-                            url=post_url,
-                            color=0xDD2A7B,
-                        )
-                        single_embed.set_author(name=f"@{post['username']}", url=post["acc_url"])
-                        if post.get("display_url"):
-                            single_embed.set_image(url=post["display_url"])
-                        single_embed.set_footer(text=f"Carousel ({total_slides} slides)")
-                        await channel.send(embed=single_embed)
-
-                # Case 2: Single-image post
-                else:
-                    embed = discord.Embed(
-                        title=f"New Instagram post ({formatted_time})",
-                        description=caption if caption else "*(No caption)*",
-                        url=post_url,
-                        color=0xDD2A7B,
-                    )
-                    embed.set_author(name=f"@{post['username']}", url=post["acc_url"])
-
-                    file_attachment = None
-                    if post.get("display_url"):
-                        img_data = await loop_obj.run_in_executor(
-                            None, _download_image_bytes, post["display_url"]
-                        )
-                        if img_data:
-                            file_attachment = discord.File(io.BytesIO(img_data), filename="post.jpg")
-                            embed.set_image(url="attachment://post.jpg")
-                        else:
-                            embed.set_image(url=post["display_url"])
-
-                    if file_attachment:
-                        await channel.send(embed=embed, file=file_attachment)
-                    else:
-                        await channel.send(embed=embed)
-
-                self.last_shortcodes[username] = shortcode
-                print(
-                    f"[Instagram Cog] Successfully posted update for @{username} ({shortcode}, carousel={total_slides > 1})"
+                posts = await loop_obj.run_in_executor(
+                    None, fetch_recent_posts_sync, username, SESSION_ID
                 )
-
-                # Small delay between multiple accounts
-                await asyncio.sleep(4)
-
+                for post in new_posts(posts, mark, seen)[:MAX_POSTS_PER_CHECK]:
+                    try:
+                        await self._send_post(channel, post)
+                    except Exception:
+                        HEALTH.delivery(False)
+                        raise
+                    HEALTH.delivery(True)
+                    self.marks[username] = post["timestamp"].timestamp()
+                    print(f"[Instagram Cog] Posted update for @{username} ({post['shortcode']})")
+                    await asyncio.sleep(4)
             except Exception as e:
                 print(f"[Instagram Cog] Error processing @{username}: {e}")
+
+    async def _send_post(self, channel, post):
+        try:
+            await self._send_with_images(channel, post)
+        except discord.HTTPException as e:
+            if e.status not in (400, 413):
+                raise
+            # Refused, usually because the images are too big. Send the link instead.
+            print(f"[Instagram Cog] Images refused for {post['shortcode']} ({e.status}); sending link only")
+            await channel.send(embed=self._plain_embed(post))
+
+    async def _send_with_images(self, channel, post):
+        post_url = post["post_url"]
+        # Prepare post details
+        formatted_time = post["timestamp"].strftime("%Y-%m-%d %H:%M UTC")
+        caption = post["caption"]
+        if len(caption) > 1000:
+            caption = caption[:997] + "..."
+
+        images = post.get("images", [])
+        total_slides = len(images)
+        sent = False
+        loop_obj = asyncio.get_running_loop()
+
+        # Case 1: Carousel post (multiple images)
+        if total_slides > 1:
+            # Discord allows at most 10 embeds/files per individual message.
+            # We chunk into batches of 10 so carousels of 10+ slides (up to Instagram's 20 limit) are completely sent.
+            CHUNK_SIZE = 10
+            for chunk_idx, i in enumerate(range(0, total_slides, CHUNK_SIZE)):
+                chunk_images = images[i:i + CHUNK_SIZE]
+                download_tasks = [
+                    loop_obj.run_in_executor(None, _download_image_bytes, url)
+                    for url in chunk_images
+                ]
+                downloaded_bytes = await asyncio.gather(*download_tasks)
+
+                embeds = []
+                files = []
+                for sub_idx, img_data in enumerate(downloaded_bytes):
+                    if not img_data:
+                        continue
+                    slide_num = i + sub_idx + 1
+                    filename = f"slide_{slide_num}.jpg"
+                    files.append(discord.File(io.BytesIO(img_data), filename=filename))
+
+                    # Multiple embeds sharing the same URL form a Discord Gallery Grid
+                    e = discord.Embed(url=post_url, color=0xDD2A7B)
+                    e.set_image(url=f"attachment://{filename}")
+
+                    # Main embed details on first slide of first chunk
+                    if not embeds and not sent:
+                        e.title = f"New Instagram post ({formatted_time})"
+                        desc = caption if caption else "*(No caption)*"
+                        e.description = f"{desc}\n\n[View all {total_slides} slides on Instagram ↗]({post_url})"
+                        e.set_author(name=f"@{post['username']}", url=post["acc_url"])
+                        e.set_footer(text=f"All {total_slides} slides attached • Click any image to view all slides")
+                    elif not embeds:
+                        e.title = f"Post continuation (Slides {i+1}–{min(i+CHUNK_SIZE, total_slides)})"
+                        e.set_footer(text=f"Slides {i+1} to {min(i+CHUNK_SIZE, total_slides)} of {total_slides}")
+
+                    embeds.append(e)
+
+                if embeds:
+                    await channel.send(embeds=embeds, files=files)
+                    sent = True
+                await asyncio.sleep(1)
+            if not sent:
+                await channel.send(embed=self._plain_embed(post))
+
+        # Case 2: Single-image post
+        else:
+            embed = discord.Embed(
+                title=f"New Instagram post ({formatted_time})",
+                description=caption if caption else "*(No caption)*",
+                url=post_url,
+                color=0xDD2A7B,
+            )
+            embed.set_author(name=f"@{post['username']}", url=post["acc_url"])
+
+            file_attachment = None
+            if post.get("display_url"):
+                img_data = await loop_obj.run_in_executor(
+                    None, _download_image_bytes, post["display_url"]
+                )
+                if img_data:
+                    file_attachment = discord.File(io.BytesIO(img_data), filename="post.jpg")
+                    embed.set_image(url="attachment://post.jpg")
+                else:
+                    embed.set_image(url=post["display_url"])
+
+            if file_attachment:
+                await channel.send(embed=embed, file=file_attachment)
+            else:
+                await channel.send(embed=embed)
 
     @check_posts.before_loop
     async def before_check_posts(self):
@@ -358,6 +392,7 @@ class Instagram(commands.Cog):
 def send_post_via_webhook(webhook_url: str, post: dict):
     """Sends a single Instagram post as an embed (or gallery if carousel) to Discord via Webhook.
     Handles carousels of any size by chunking into batches of 10 if necessary (Discord's per-message limit).
+    Raises DiscordError if nothing was delivered.
     """
     username = post["username"]
     post_url = post["post_url"]
@@ -403,7 +438,7 @@ def send_post_via_webhook(webhook_url: str, post: dict):
                 "image": {"url": f"attachment://{filename}"}
             }
 
-            if sub_idx == 0 and chunk_idx == 0:
+            if not embeds_payload and chunk_idx == 0:
                 embed["title"] = f"New Instagram post ({formatted_time})"
                 caption_text = caption[:900] if caption else "*(No caption)*"
                 if total_slides > 1:
@@ -419,7 +454,7 @@ def send_post_via_webhook(webhook_url: str, post: dict):
                     "name": f"@{username}",
                     "url": post["acc_url"],
                 }
-            elif sub_idx == 0:
+            elif not embeds_payload:
                 embed["title"] = f"Post continuation (Slides {i+1}–{min(i+CHUNK_SIZE, total_slides)})"
                 embed["footer"] = {
                     "text": f"Slides {i+1} to {min(i+CHUNK_SIZE, total_slides)} of {total_slides}"
@@ -428,33 +463,43 @@ def send_post_via_webhook(webhook_url: str, post: dict):
 
             embeds_payload.append(embed)
 
-        payload = {
-            "embeds": embeds_payload if embeds_payload else [
-                {
-                    "title": f"New Instagram post ({formatted_time})",
-                    "url": post_url,
-                    "description": f"{caption}\n\n[View on Instagram ↗]({post_url})",
-                    "color": 14494331,
-                    "author": {"name": f"@{username}", "url": post["acc_url"]}
-                }
-            ]
+        plain_embed = {
+            "title": f"New Instagram post ({formatted_time})",
+            "url": post_url,
+            "description": f"{caption[:900]}\n\n[View on Instagram ↗]({post_url})",
+            "color": 14494331,
+            "author": {"name": f"@{username}", "url": post["acc_url"]}
         }
+        if chunk_idx > 0 and not embeds_payload:
+            continue
+        payload = {"embeds": embeds_payload or [plain_embed]}
 
         # If USE_WEBHOOK_PROFILE is disabled, override the sender name with the feed name.
         # avatar_url is never sent so Discord always displays the webhook custom profile picture.
         if not USE_WEBHOOK_PROFILE:
             payload["username"] = display_name
 
-        if files_payload:
-            files_payload["payload_json"] = (None, json.dumps(payload), "application/json")
-            resp = requests.post(webhook_url, files=files_payload)
-        else:
-            resp = requests.post(webhook_url, json=payload)
-
-        if resp.status_code in [200, 204]:
-            print(f"[Success] Delivered chunk {chunk_idx + 1} for @{username} to Discord webhook.")
-        else:
-            print(f"[Error] Discord error for @{username}: {resp.status_code} - {resp.text}")
+        try:
+            if files_payload:
+                files_payload["payload_json"] = (None, json.dumps(payload), "application/json")
+                try:
+                    discord_request("POST", webhook_url, files=files_payload)
+                except DiscordError as e:
+                    if chunk_idx > 0 or e.status not in (400, 413):
+                        raise
+                    # Refused, usually because the images are too big. Send the link instead.
+                    print(f"[Webhook] Images refused for {post['shortcode']} ({e.status}); sending link only")
+                    discord_request("POST", webhook_url, json={**payload, "embeds": [plain_embed]})
+                    return
+            else:
+                discord_request("POST", webhook_url, json=payload)
+        except DiscordError as e:
+            if chunk_idx == 0:
+                raise
+            # The post is already in the channel; retrying it would duplicate the first slides.
+            print(f"[Error] Later slides of {post['shortcode']} not delivered: {e}")
+            return
+        print(f"[Success] Delivered chunk {chunk_idx + 1} for @{username} to Discord webhook.")
 
 
 def setup(bot):
